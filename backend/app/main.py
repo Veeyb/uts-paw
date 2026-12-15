@@ -1,11 +1,23 @@
+import asyncio
+import os
+from typing import Literal
+
+import httpx
+from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
 from models import Item, Kategori
+
+load_dotenv()
+LLM_MODE = os.environ.get("LLM_MODE", "tiruan")
+LLM_BASE_URL = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 
 app = FastAPI(title="API Koleksi Tanaman Hias (UTS)")
 app.add_middleware(
@@ -90,3 +102,44 @@ def hapus_item(item_id: int, db: Session = Depends(get_db)):
     db.delete(item)
     db.commit()
     return None
+
+
+class SaranTanamanIn(BaseModel):
+    judul: str = Field(..., min_length=2, max_length=150)
+    namaLatin: str = Field(default="", max_length=150)
+
+
+class SaranTanamanOut(BaseModel):
+    kategori: Literal["Tanaman Hias Daun", "Tanaman Hias Bunga", "Tanaman Hias Merambat"]
+    frekuensiSiram: str = Field(..., min_length=3)
+    kebutuhanCahaya: Literal["Rendah", "Sedang", "Tinggi"]
+
+
+@app.post("/items/saran-ai", response_model=SaranTanamanOut)
+async def saran_ai_tanaman(payload: SaranTanamanIn):
+    if LLM_MODE == "tiruan":
+        await asyncio.sleep(2)
+        return SaranTanamanOut(
+            kategori="Tanaman Hias Daun",
+            frekuensiSiram="2 Kali Seminggu",
+            kebutuhanCahaya="Sedang",
+        )
+    sistem = (
+        "Berikan saran kategori, frekuensiSiram, dan kebutuhanCahaya untuk tanaman hias "
+        'dalam JSON valid: {"kategori": "Tanaman Hias Daun|Tanaman Hias Bunga|Tanaman Hias Merambat", '
+        '"frekuensiSiram": "...", "kebutuhanCahaya": "Rendah|Sedang|Tinggi"}. Jawab hanya JSON.'
+    )
+    isi = f"Nama tanaman: {payload.judul}. Nama Latin: {payload.namaLatin}"
+    headers = {"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"}
+    body = {
+        "model": LLM_MODEL,
+        "messages": [{"role": "system", "content": sistem}, {"role": "user", "content": isi}],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            res = await client.post(f"{LLM_BASE_URL}/chat/completions", headers=headers, json=body)
+            res.raise_for_status()
+        konten = res.json()["choices"][0]["message"]["content"]
+        return SaranTanamanOut.model_validate_json(konten)
+    except (httpx.HTTPError, KeyError, IndexError, ValidationError) as err:
+        raise HTTPException(status_code=502, detail=f"Gagal memproses respons AI: {err}")
